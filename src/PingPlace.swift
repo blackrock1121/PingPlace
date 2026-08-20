@@ -32,6 +32,8 @@ private enum AppConstants {
   static let maxAccessibilityNodesPerWindow = 10_000
   static let dockPadding: CGFloat = 30
   static let bannerRightPadding: CGFloat = 16
+  static let reapplyDelays: [TimeInterval] = [0.06, 0.15, 0.3, 0.6]
+  static let bannerMissThreshold = 2
   static let bannerSubroles: Set<String> = [
     "AXNotificationCenterBanner", "AXNotificationCenterAlert",
     "AXNotificationCenterNotification", "AXNotificationCenterBannerWindow",
@@ -168,6 +170,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private var statusItem: NSStatusItem?
   private var observedWindows = Set<AXUIElement>()
   private var placementByWindow = [AXUIElement: WindowPlacementState]()
+  private var missCountByWindow = [AXUIElement: Int]()
+  private var reapplyGeneration = 0
 
   private let logger = Logger.app
   private let logFileURL = FileManager.default.homeDirectoryForCurrentUser
@@ -264,6 +268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let currentWindows = Set(notificationCenterWindows)
     observedWindows.formIntersection(currentWindows)
     placementByWindow = placementByWindow.filter { currentWindows.contains($0.key) }
+    missCountByWindow = missCountByWindow.filter { currentWindows.contains($0.key) }
 
     for window in currentWindows {
       guard observedWindows.insert(window).inserted else { continue }
@@ -280,6 +285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     debug("Observed \(notification) on \(summary(for: element))")
     refreshWindowObservers()
     moveAll()
+    scheduleReapply()
   }
 
   private func classify(_ root: AXUIElement) -> NotificationCenterWindowKind {
@@ -338,7 +344,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     case .banner(let element):
       banner = element
     case .other:
-      restoreWindowIfNeeded(window, reason: "No banner visible")
+      noBannerFound(window)
       debug("Skipping window without banner")
       return
     case .indeterminate:
@@ -352,7 +358,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
       let bannerFrame = banner.frame(),
       let windowFrame = window.frame()
     else {
-      restoreWindowIfNeeded(window, reason: "No banner visible")
+      noBannerFound(window)
       debug("Skipping window without banner")
       return
     }
@@ -391,6 +397,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let updatedFrame = window.frame()
     if result == .success {
       placementByWindow[window] = placement
+      missCountByWindow[window] = 0
     }
     debug(
       "Set window position result=\(result.name) target=\(NSStringFromPoint(target)) after=\(updatedFrame.map(NSStringFromRect) ?? "nil")"
@@ -411,6 +418,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     if result == .success {
       placementByWindow.removeValue(forKey: window)
     }
+  }
+
+  private func scheduleReapply() {
+    reapplyGeneration &+= 1
+    let generation = reapplyGeneration
+    for delay in AppConstants.reapplyDelays {
+      DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+        guard let self, self.reapplyGeneration == generation else { return }
+        self.refreshWindowObservers()
+        self.moveAll()
+      }
+    }
+  }
+
+  private func noBannerFound(_ window: AXUIElement) {
+    let misses = (missCountByWindow[window] ?? 0) + 1
+    missCountByWindow[window] = misses
+    guard misses >= AppConstants.bannerMissThreshold else {
+      debug("No banner visible (miss \(misses)/\(AppConstants.bannerMissThreshold)), deferring restore")
+      return
+    }
+    restoreWindowIfNeeded(window, reason: "No banner visible (confirmed)")
+    missCountByWindow[window] = 0
   }
 
   private func containingScreen(for windowFrame: CGRect) -> NSScreen? {
