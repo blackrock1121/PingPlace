@@ -32,12 +32,20 @@ private enum AppConstants {
   static let maxAccessibilityNodesPerWindow = 10_000
   static let dockPadding: CGFloat = 30
   static let bannerRightPadding: CGFloat = 16
-  static let reapplyDelays: [TimeInterval] = [0.06, 0.15, 0.3, 0.6]
-  static let bannerMissThreshold = 2
+  static let watchdogInterval: TimeInterval = 0.2
+  static let watchdogTailAfterEvent: TimeInterval = 2
+  static let bannerMissGrace: TimeInterval = 1.5
+  static let bannerMissWatchdogLimit: TimeInterval = 10
+  static let scanSummaryLimit = 16
   static let bannerSubroles: Set<String> = [
     "AXNotificationCenterBanner", "AXNotificationCenterAlert",
     "AXNotificationCenterNotification", "AXNotificationCenterBannerWindow",
   ]
+  static let bannerSubrolePrefix = "AXNotificationCenter"
+
+  static func isBannerSubrole(_ subrole: String) -> Bool {
+    bannerSubroles.contains(subrole) || subrole.hasPrefix(bannerSubrolePrefix)
+  }
   static let subsystem = "com.grimridge.PingPlace"
 }
 
@@ -118,7 +126,7 @@ private enum NotificationCenterWindowKind {
   case panel
   case desktopWidget
   case banner(AXUIElement)
-  case other
+  case other(scan: String)
   case indeterminate
 }
 
@@ -170,8 +178,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private var statusItem: NSStatusItem?
   private var observedWindows = Set<AXUIElement>()
   private var placementByWindow = [AXUIElement: WindowPlacementState]()
-  private var missCountByWindow = [AXUIElement: Int]()
-  private var reapplyGeneration = 0
+  private var bannerMissedSince = [AXUIElement: Date]()
+  private var bannerMissSawEvent = Set<AXUIElement>()
+  private var isHandlingAXEvent = false
+  private var watchdogTimer: Timer?
+  private var watchdogDeadline = Date.distantPast
 
   private let logger = Logger.app
   private let logFileURL = FileManager.default.homeDirectoryForCurrentUser
@@ -268,7 +279,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let currentWindows = Set(notificationCenterWindows)
     observedWindows.formIntersection(currentWindows)
     placementByWindow = placementByWindow.filter { currentWindows.contains($0.key) }
-    missCountByWindow = missCountByWindow.filter { currentWindows.contains($0.key) }
+    bannerMissedSince = bannerMissedSince.filter { currentWindows.contains($0.key) }
+    bannerMissSawEvent.formIntersection(currentWindows)
 
     for window in currentWindows {
       guard observedWindows.insert(window).inserted else { continue }
@@ -283,9 +295,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
   fileprivate func handleAXNotification(_ notification: String, element: AXUIElement) {
     debug("Observed \(notification) on \(summary(for: element))")
+    watchdogDeadline = Date().addingTimeInterval(AppConstants.watchdogTailAfterEvent)
+    bannerMissSawEvent.formUnion(bannerMissedSince.keys)
+    isHandlingAXEvent = true
+    defer { isHandlingAXEvent = false }
     refreshWindowObservers()
     moveAll()
-    scheduleReapply()
   }
 
   private func classify(_ root: AXUIElement) -> NotificationCenterWindowKind {
@@ -293,6 +308,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var visited = Set<AXUIElement>()
     var containsDesktopWidget = false
     var banner: AXUIElement?
+    var seenRoles = Set<String>()
+    var seenSubroles = Set<String>()
 
     while let element = pending.popLast() {
       guard visited.insert(element).inserted else { continue }
@@ -309,11 +326,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
       }
 
-      if banner == nil,
-        let subrole = element.attribute(kAXSubroleAttribute, as: String.self),
-        AppConstants.bannerSubroles.contains(subrole)
-      {
-        banner = element
+      if let role = element.attribute(kAXRoleAttribute, as: String.self) {
+        seenRoles.insert(role)
+      }
+
+      if let subrole = element.attribute(kAXSubroleAttribute, as: String.self) {
+        seenSubroles.insert(subrole)
+        if banner == nil, AppConstants.isBannerSubrole(subrole) {
+          banner = element
+        }
       }
 
       pending.append(contentsOf: element.children().reversed())
@@ -321,7 +342,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     if containsDesktopWidget { return .desktopWidget }
     if let banner { return .banner(banner) }
-    return .other
+    return .other(
+      scan: scanSummary(visited: visited.count, roles: seenRoles, subroles: seenSubroles))
+  }
+
+  private func scanSummary(visited: Int, roles: Set<String>, subroles: Set<String>) -> String {
+    func list(_ values: Set<String>) -> String {
+      values.sorted().prefix(AppConstants.scanSummaryLimit).joined(separator: ",")
+    }
+    return "visited=\(visited) roles=[\(list(roles))] subroles=[\(list(subroles))]"
   }
 
   private func summary(for element: AXUIElement) -> String {
@@ -343,8 +372,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
       return
     case .banner(let element):
       banner = element
-    case .other:
-      noBannerFound(window)
+    case .other(let scan):
+      noBannerFound(window, scan: scan)
       debug("Skipping window without banner")
       return
     case .indeterminate:
@@ -358,8 +387,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
       let bannerFrame = banner.frame(),
       let windowFrame = window.frame()
     else {
-      noBannerFound(window)
-      debug("Skipping window without banner")
+      noBannerFound(window, scan: "frame unavailable")
+      debug("Skipping window without banner frame")
       return
     }
 
@@ -397,7 +426,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let updatedFrame = window.frame()
     if result == .success {
       placementByWindow[window] = placement
-      missCountByWindow[window] = 0
+      bannerMissedSince.removeValue(forKey: window)
+      bannerMissSawEvent.remove(window)
     }
     debug(
       "Set window position result=\(result.name) target=\(NSStringFromPoint(target)) after=\(updatedFrame.map(NSStringFromRect) ?? "nil")"
@@ -406,6 +436,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
   private func moveAll() {
     notificationCenterWindows.forEach(move)
+    syncWatchdog()
   }
 
   private func restoreWindowIfNeeded(_ window: AXUIElement, reason: String) {
@@ -417,30 +448,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     )
     if result == .success {
       placementByWindow.removeValue(forKey: window)
+      bannerMissSawEvent.remove(window)
     }
   }
 
-  private func scheduleReapply() {
-    reapplyGeneration &+= 1
-    let generation = reapplyGeneration
-    for delay in AppConstants.reapplyDelays {
-      DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-        guard let self, self.reapplyGeneration == generation else { return }
+  private func syncWatchdog() {
+    let now = Date()
+    let hasLivePlacement = placementByWindow.keys.contains { window in
+      guard let missedSince = bannerMissedSince[window] else { return true }
+      return now.timeIntervalSince(missedSince) < AppConstants.bannerMissWatchdogLimit
+    }
+    let shouldRun = hasLivePlacement || now < watchdogDeadline
+
+    if shouldRun {
+      guard watchdogTimer == nil else { return }
+      let timer = Timer(timeInterval: AppConstants.watchdogInterval, repeats: true) {
+        [weak self] _ in
+        guard let self else { return }
         self.refreshWindowObservers()
         self.moveAll()
       }
+      RunLoop.main.add(timer, forMode: .common)
+      watchdogTimer = timer
+      debug("Placement watchdog started")
+    } else {
+      guard let watchdogTimer else { return }
+      watchdogTimer.invalidate()
+      self.watchdogTimer = nil
+      debug("Placement watchdog stopped")
     }
   }
 
-  private func noBannerFound(_ window: AXUIElement) {
-    let misses = (missCountByWindow[window] ?? 0) + 1
-    missCountByWindow[window] = misses
-    guard misses >= AppConstants.bannerMissThreshold else {
-      debug("No banner visible (miss \(misses)/\(AppConstants.bannerMissThreshold)), deferring restore")
+  private func noBannerFound(_ window: AXUIElement, scan: String) {
+    guard placementByWindow[window] != nil else {
+      bannerMissedSince.removeValue(forKey: window)
+      bannerMissSawEvent.remove(window)
       return
     }
-    restoreWindowIfNeeded(window, reason: "No banner visible (confirmed)")
-    missCountByWindow[window] = 0
+
+    let now = Date()
+    if bannerMissedSince[window] == nil {
+      bannerMissedSince[window] = now
+      if isHandlingAXEvent { bannerMissSawEvent.insert(window) }
+      debug("Banner no longer visible fromEvent=\(isHandlingAXEvent) \(scan)")
+    }
+
+    let missedSince = bannerMissedSince[window] ?? now
+    let elapsed = now.timeIntervalSince(missedSince)
+    let elapsedText = String(format: "%.2f", elapsed)
+    guard elapsed >= AppConstants.bannerMissGrace else {
+      debug("No banner visible for \(elapsedText)s, deferring restore")
+      return
+    }
+
+    guard bannerMissSawEvent.contains(window) else {
+      debug("No banner visible for \(elapsedText)s without AX activity, holding placement")
+      return
+    }
+
+    restoreWindowIfNeeded(window, reason: "No banner visible for \(elapsedText)s")
+    bannerMissedSince.removeValue(forKey: window)
+    bannerMissSawEvent.remove(window)
   }
 
   private func containingScreen(for windowFrame: CGRect) -> NSScreen? {
@@ -582,6 +650,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     if let url = urls[sender.title].flatMap(URL.init) { NSWorkspace.shared.open(url) }
   }
 
+  private var buildTimestamp: String? {
+    guard
+      let path = Bundle.main.executableURL?.path,
+      let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+      let modified = attributes[.modificationDate] as? Date
+    else {
+      return nil
+    }
+    let formatter = DateFormatter()
+    formatter.dateFormat = "yyyy-MM-dd HH:mm"
+    return formatter.string(from: modified)
+  }
+
   @objc private func showAbout() {
     let windowWidth: CGFloat = 320
     let windowHeight: CGFloat = 220
@@ -601,6 +682,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     let content = NSView(frame: NSRect(x: 0, y: 0, width: windowWidth, height: windowHeight))
     let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "N/A"
+    let versionText = buildTimestamp.map { "Version \(version) (\($0))" } ?? "Version \(version)"
     let copyright = Bundle.main.infoDictionary?["NSHumanReadableCopyright"] as? String ?? ""
 
     let contentWidth = windowWidth - (horizontalPadding * 2)
@@ -643,7 +725,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
       (
         {
-          let f = NSTextField(labelWithString: "Version \(version)")
+          let f = NSTextField(labelWithString: versionText)
           f.alignment = .center
           return f
         }(),
